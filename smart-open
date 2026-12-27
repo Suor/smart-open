@@ -1,0 +1,702 @@
+#!/usr/bin/env python3
+"""smart-open: open a file, finding it by path suffix if needed.
+
+Text and images go to sublime, folders, html, other files (sound, video,
+pdf…) and URLs to their default app.
+
+Usage:
+  smart-open [--from <dir>] <path>[:line[:col]]
+  smart-open --find [--from <dir>] <path>
+  smart-open --patch-guake [--repatch]
+
+Tries the path as-is first. If not found, searches a prioritised list of
+roots for a file whose path ends with the given suffix: the project tree
+(git root or cwd), then the folders of the Sublime project covering it,
+then Claude Code's additionalDirectories. The first root with any hit
+decides — a curated root outranks a broad one. The project is that of
+--from, else of herdr's focused pane, else of the cwd.
+
+~/.config/smart-open.json, all keys optional: "bases", folders a ref may be
+relative to; "sublime_projects", a folder of .sublime-project files; "peers",
+{hostname: ssh alias of the machine whose paths show up there}.
+
+On exactly one match — opens it. On zero or many — copies
+the original argument to the clipboard and shows a notification.
+
+--patch-guake: patch guake's terminal.py so that Ctrl+click on
+non-existent paths still invokes the configured quick-open command
+(by default Guake gives up and falls through to opening the text as
+a URL in the browser). With --repatch, start over from the backed-up
+original, so changed patches replace their older versions.
+"""
+import json
+import os
+import re
+import shlex
+import shutil
+import sys
+import subprocess
+import tempfile
+from pathlib import Path
+
+HTTP_URL_RE = re.compile(r"^https?://", re.IGNORECASE)
+
+CONFIG_FILE = Path("~/.config/smart-open.json").expanduser()
+CONFIG = json.loads(CONFIG_FILE.read_text()) if CONFIG_FILE.exists() else {}
+
+# A scan this big is a misfire, not a search — no suffix worth opening hides
+# past it, and reading on is unbounded work.
+MAX_SCAN_FILES = 200_000
+
+# Depth cap for roots at or above ~, where the listing is effectively
+# unbounded: --follow walks wine's dosdevices/z: -> / and re-enters the whole
+# filesystem once per prefix.
+WIDE_ROOT_DEPTH = 2
+
+# Where refs are relative to when the focused cwd doesn't say: a remote herdr
+# pane's cwd is invisible here, but its tree is synced to the same path.
+KNOWN_BASES = [Path(p).expanduser() for p in CONFIG.get("bases", [])]
+
+# ssh alias of the other machine: a pane there prints its own paths.
+PEER = CONFIG.get("peers", {}).get(os.uname().nodename)
+REMOTE_CACHE = Path("~/.cache/smart-open").expanduser()
+
+# folder_exclude_patterns of the covering Sublime projects, by folder: what is
+# hidden from the editor is not a place to open a file from.
+FOLDER_EXCLUDES = {}
+
+
+def parse_arg(arg):
+    """Split 'path:line[:col]' into (path, 'line[:col]' or '').
+
+    Trailing parts are treated as line/col only if numeric.
+    """
+    parts = arg.split(":")
+    tail = []
+    while len(parts) > 1 and parts[-1].isdigit():
+        tail.insert(0, parts.pop())
+    return ":".join(parts), ":".join(tail)
+
+
+def find_project_root(start):
+    p = Path(start).resolve()
+    for cur in [p, *p.parents]:
+        if (cur / ".git").exists():
+            return cur
+    return p
+
+
+def find_herdr():
+    """Locate the herdr binary, or None.
+
+    The click handler that invokes us may run with a minimal PATH, so check
+    PATH first, then fall back to the usual install locations. ~/.local/bin is
+    where herdr actually lives here; /usr/bin is just a guess.
+    """
+    found = shutil.which("herdr")
+    if found:
+        return found
+    for cand in (
+        os.path.expanduser("~/.local/bin/herdr"),
+        "/usr/local/bin/herdr",
+        "/usr/bin/herdr",
+    ):
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+def herdr_focused_cwd():
+    """Return cwd of herdr's focused pane, or None.
+
+    Guake's Ctrl+click passes Guake's own shell cwd, which is unrelated to the
+    herdr pane the user is actually looking at. herdr knows which pane is
+    focused, so prefer that when herdr is running.
+    """
+    herdr = find_herdr()
+    if herdr is None:
+        return None
+    try:
+        out = subprocess.run(
+            [herdr, "pane", "list"],
+            capture_output=True, text=True, timeout=2, check=True,
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError,
+            subprocess.TimeoutExpired):
+        return None
+    try:
+        panes = json.loads(out.stdout).get("result", {}).get("panes", [])
+    except ValueError:
+        return None
+    for p in panes:
+        if p.get("focused") and p.get("cwd"):
+            return Path(p["cwd"])
+    return None
+
+
+def scan_depth(root):
+    """WIDE_ROOT_DEPTH for a root at or above ~, else None (no limit)."""
+    home = Path.home().resolve()
+    r = Path(root).resolve()
+    return WIDE_ROOT_DEPTH if r == home or r in home.parents else None
+
+
+def match_files_rg(root, suffix):
+    """Paths under root ending with suffix, matched as rg streams them.
+
+    Matching inside the read loop keeps only hits in memory, and the limit then
+    counts what was read — the listing itself has no bound worth trusting.
+    """
+    # NOTE: rg -g '**/suffix' filters ~3x faster, but then nothing is read to count.
+    cmd = ["/usr/bin/rg", "--files", "--hidden", "--follow", "-g", "!.git"]
+    for folder, patterns in FOLDER_EXCLUDES.items():
+        # Only folders inside the root: one enclosing it speaks for another scope.
+        if realpath(root) in (realpath(folder), *realpath(folder).parents):
+            for pat in patterns:
+                # Sublime's leading // pins a pattern to the folder itself.
+                sub = pat[2:] if pat.startswith("//") else f"**/{pat}"
+                # Trailing slash: the patterns name folders, files stay visible.
+                cmd += ["-g", f"!{folder}/{sub}/"]
+    depth = scan_depth(root)
+    if depth is not None:
+        cmd += ["--max-depth", str(depth)]
+    try:
+        # rg anchors -g globs at its cwd, and the exclude globs are absolute.
+        proc = subprocess.Popen(cmd + [str(root)], cwd="/", stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True)
+    except FileNotFoundError:
+        return []
+    tail = "/" + suffix
+    matches = []
+    scanned = 0
+    with proc:
+        for line in proc.stdout:
+            scanned += 1
+            f = line.rstrip("\n")
+            if f.endswith(tail) or os.path.basename(f) == suffix:
+                matches.append(f)
+            if scanned >= MAX_SCAN_FILES:
+                proc.kill()
+                break
+    return matches
+
+
+def find_matches(path_suffix, root, start=None):
+    """Return list of files whose path ends with path_suffix.
+
+    Match on a path-separator boundary (or whole basename).
+    """
+    # Try the path verbatim first.
+    direct = Path(path_suffix).expanduser()
+    if direct.exists():
+        return [str(absolute(Path.cwd(), path_suffix))]
+
+    rel = path_suffix.lstrip("./").rstrip("/")
+    if not rel:
+        return []
+
+    roots = collect_roots(start, root)
+
+    # Cheap stat pass before any tree walk: resolve the suffix against the start
+    # dir and each of its ancestors (then the project root and its ancestors),
+    # then against each declared root. A ref like
+    # "challenges/challenges/loot.nut" is usually relative to some parent of the
+    # focused cwd, not the cwd itself — so if its leading dir doesn't exist here,
+    # walk up until it does. Deepest base wins (most specific match).
+    for base in ancestor_bases(start, root) + KNOWN_BASES + roots:
+        cand = base / rel
+        if cand.exists():
+            return [str(cand)]
+
+    # Suffix scan root by root: the first root with any hit decides, so a
+    # curated root (Sublime project folder) outranks a broad one where the same
+    # path exists in a dozen mod hook trees.
+    for r in roots:
+        matches = scan_root(r, rel)
+        if matches:
+            return matches
+    return []
+
+
+def collect_roots(start, root):
+    """Ordered, deduplicated search roots: most local and curated first."""
+    candidates = [Path(root)]
+    if start is not None:
+        candidates += sublime_folders(Path(start))
+        candidates += claude_dirs(Path(start))
+    candidates += sublime_folders(Path(root))
+    candidates += claude_dirs(Path(root))
+
+    # Deduplicate by realpath but keep the path as declared: bbm/base/scripts-base
+    # is a symlink into data_001/scripts, and Sublime only treats a file as part
+    # of the project when opened under the folder path the project declares.
+    roots, seen = [], set()
+    for c in candidates:
+        real = os.path.realpath(c)
+        if real not in seen and c.is_dir():
+            seen.add(real)
+            roots.append(c)
+    return roots
+
+
+def ancestor_bases(start, root):
+    bases = []
+    for origin in (start, root):
+        if origin is None:
+            continue
+        o = Path(origin).resolve()
+        for base in (o, *o.parents):
+            if base not in bases:
+                bases.append(base)
+    return bases
+
+
+def scan_root(root, suffix):
+    matches = match_files_rg(root, suffix)
+
+    # Deduplicate while preserving order.
+    # NOTE: which alias of a symlinked file survives follows rg's walk order, which
+    # varies; harmless only while a single root holds just one alias of a file.
+    seen = set()
+    uniq = []
+    for m in matches:
+        rp = os.path.realpath(m)
+        if rp not in seen:
+            seen.add(rp)
+            uniq.append(m)
+    return uniq
+
+
+def sublime_folders(start):
+    """Folders of the Sublime projects covering start, innermost project first.
+
+    A project counts as covering start when one of its folders is start or an
+    ancestor of it; the project whose matching folder sits deepest wins, since
+    that is the most specific editing scope.
+    """
+    start = Path(os.path.realpath(start))
+    shared = [Path(CONFIG["sublime_projects"]).expanduser()] if "sublime_projects" in CONFIG else []
+    project_files = []
+    for base in (*shared, start, *start.parents):
+        project_files += sorted(base.glob("*.sublime-project"))
+
+    covering = []
+    for pf in project_files:
+        folders = sublime_project_folders(pf)
+        depths = [len(f.parts) for f in map(realpath, folders)
+                  if f == start or f in start.parents]
+        if depths:
+            covering.append((max(depths), folders))
+            FOLDER_EXCLUDES.update(folders)
+    covering.sort(key=lambda item: -item[0])
+    return [f for _depth, folders in covering for f in folders]
+
+
+def sublime_project_folders(project_file):
+    """Map each folder of the project to its folder_exclude_patterns."""
+    try:
+        data = loads_jsonish(project_file.read_text())
+    except (OSError, ValueError):
+        return {}
+    folders = {}
+    for entry in data.get("folders", []):
+        path = entry.get("path") if isinstance(entry, dict) else None
+        if path:
+            folders[absolute(project_file.parent, path)] = entry.get(
+                "folder_exclude_patterns", [])
+    return folders
+
+
+def claude_dirs(start):
+    """Claude Code's permissions.additionalDirectories for the project at start.
+
+    Read from the innermost .claude/ at or above start; local settings first,
+    as they are what the running session actually got.
+    """
+    start = Path(os.path.realpath(start))
+    for base in (start, *start.parents):
+        settings = [base / ".claude" / name
+                    for name in ("settings.local.json", "settings.json")]
+        if not any(s.exists() for s in settings):
+            continue
+        dirs = []
+        for s in settings:
+            try:
+                data = loads_jsonish(s.read_text())
+            except (OSError, ValueError):
+                continue
+            for d in data.get("permissions", {}).get("additionalDirectories", []):
+                dirs.append(absolute(base, d))
+        return dirs
+    return []
+
+
+def absolute(base, path):
+    """Resolve path against base without following symlinks."""
+    expanded = Path(os.path.expanduser(path))
+    if not expanded.is_absolute():
+        expanded = base / expanded
+    return Path(os.path.normpath(expanded))
+
+
+def realpath(path):
+    return Path(os.path.realpath(path))
+
+
+def loads_jsonish(text):
+    """Parse JSON with // and /* */ comments and trailing commas.
+
+    Sublime project files are JSON5-ish and no json5 module is installed here.
+    """
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif text.startswith("//", i):
+            i = text.find("\n", i)
+            if i < 0:
+                break
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        else:
+            out.append(text[i])
+            i += 1
+    return json.loads(re.sub(r",(\s*[}\]])", r"\1", "".join(out)))
+
+
+def fetch_from_peer(path):
+    """Copy an absolute path from the other machine into the cache, or None."""
+    path = os.path.expanduser(path)
+    if PEER is None or not os.path.isabs(path):
+        return None
+    local = REMOTE_CACHE / PEER / path.lstrip("/")
+    local.parent.mkdir(parents=True, exist_ok=True)
+    with open(local, "wb") as f:
+        r = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", PEER,
+             "test -f {0} && cat {0}".format(shlex.quote(path))],
+            stdout=f, stderr=subprocess.DEVNULL, timeout=30,
+        )
+    if r.returncode != 0:
+        local.unlink()
+        return None
+    return str(local)
+
+
+def find_on_peer(path, origin):
+    """What the other machine resolves a ref to, from origin or its own focused pane."""
+    if PEER is None:
+        return []
+    r = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", PEER,
+         shlex.join([os.path.abspath(__file__), "--find", *(["--from", origin] if origin else []), path])],
+        capture_output=True, text=True, timeout=30,
+    )
+    return r.stdout.splitlines()
+
+
+def copy_to_clipboard(text):
+    for cmd in (["xclip", "-selection", "clipboard"], ["xsel", "-b", "-i"]):
+        try:
+            subprocess.run(cmd, input=text.encode(), check=True)
+            return True
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            continue
+    return False
+
+
+def notify(summary, body):
+    try:
+        subprocess.run(["notify-send", summary, body], check=False)
+    except FileNotFoundError:
+        pass
+
+
+GUAKE_PATCHES = [
+    # Guake's matchers need ':line' and no '~'; also match bare paths, minus
+    # trailing sentence punctuation, so a ref like ~/dir/file.html. is clickable.
+    # VTE takes the first registered match under the cursor: ours goes before
+    # Guake's Filename:line ones, which start a path past a '!' in it.
+    (
+        """\
+from guake.globals import QUICK_OPEN_MATCHERS
+""",
+        """\
+from guake.globals import QUICK_OPEN_MATCHERS
+_FILENAME_LINE = [m for m in QUICK_OPEN_MATCHERS if "Filename:line" in m[0]]
+QUICK_OPEN_MATCHERS = [m for m in QUICK_OPEN_MATCHERS if m not in _FILENAME_LINE] + [(
+    "Bare path, optionally with :line[:col]",
+    r"(?<![[:alnum:]_.~/!-])(?:~|\\.{1,2})?/?(?:[[:alnum:]_.+@!-]+/)+[[:alnum:]_.+@!-]*[[:alnum:]_+@-](?::[0-9]+){0,2}",
+    r"^\\s*([^\\s:]+)(?::([0-9]+))?(?::[0-9]+)?$",
+)] + _FILENAME_LINE
+""",
+    ),
+    # Wrapping instead of rewriting keeps the anchor two lines long, so the patch
+    # survives Guake updates.
+    # A path Guake fails to resolve ends up in the browser as a URL; hand it to the
+    # quick-open command instead.
+    (
+        """\
+    def _find_quick_matcher(self, value):
+        for _useless, _otheruseless, extractor in QUICK_OPEN_MATCHERS:
+""",
+        """\
+    def _find_quick_matcher(self, value):
+        if value.startswith("file://"):
+            # A hyperlink's file:// URI goes to xdg-open, which bypasses the quick-open command.
+            from urllib.parse import unquote, urlparse
+            value = unquote(urlparse(value).path)
+        if self._original_find_quick_matcher(value):
+            return True
+        if value.startswith(("http://", "https://")):
+            # The matchers cut a URL at ':<port>', losing its path — leave URLs
+            # to Guake, which opens the whole matched link.
+            return False
+        # Keep the last (most generic) matching extractor — earlier ones mangle
+        # the filename — and let the quick-open command resolve it by suffix.
+        match = None
+        for _t, _m, extractor in QUICK_OPEN_MATCHERS:
+            g = re.compile(extractor).match(value)
+            if g and g.groups():
+                match = g
+        if match is None:
+            return False
+        filename = match.group(1).strip()
+        line_number = match.group(2) if len(match.groups()) >= 2 else "1"
+        self._execute_quick_open(filename, line_number)
+        return True
+
+    def _original_find_quick_matcher(self, value):
+        for _useless, _otheruseless, extractor in QUICK_OPEN_MATCHERS:
+""",
+    ),
+    # An event Guake handled but didn't stop is forwarded to the app in the
+    # terminal, which opens the same link again.
+    # An unhandled one must keep propagating: Ctrl+drag and Ctrl+click belong to
+    # VTE and to the app.
+    (
+        """\
+        elif event.button == 3 and matched_string:
+""",
+        """\
+            else:
+                return False
+            self._ctrl_click_consumed = True
+            return True
+        elif event.button == 3 and matched_string:
+""",
+    ),
+    # Swallowing the press is not enough: the release is a separate signal Guake
+    # never handled, and VTE forwards it to the app on its own.
+    (
+        """\
+    def button_press(self, terminal, event):
+""",
+        """\
+    def button_release(self, terminal, event):
+        if event.button == 1 and self._ctrl_click_consumed:
+            self._ctrl_click_consumed = False
+            return True
+        return False
+
+    def button_press(self, terminal, event):
+""",
+    ),
+    (
+        """\
+        \"\"\"
+        self.matched_value = ""
+""",
+        """\
+        \"\"\"
+        self.matched_value = ""
+        self._ctrl_click_consumed = False
+""",
+    ),
+    (
+        """\
+        self.handler_ids.append(self.connect("button-press-event", self.button_press))
+""",
+        """\
+        self.handler_ids.append(self.connect("button-press-event", self.button_press))
+        self.handler_ids.append(self.connect("button-release-event", self.button_release))
+        self._ctrl_click_consumed = False
+""",
+    ),
+    # Run the quick-open command where the click happened: Guake's own cwd is
+    # unrelated to the tab, and the clicked path is relative to the tab.
+    (
+        """\
+            subprocess.call(resolved_cmdline, shell=True)
+""",
+        """\
+            subprocess.call(resolved_cmdline, shell=True, cwd=self.get_current_directory())
+""",
+    ),
+]
+
+
+def locate_guake_terminal():
+    try:
+        import guake.terminal as gt  # type: ignore
+        return Path(gt.__file__)
+    except ImportError:
+        pass
+    for base in ("/usr/lib", "/usr/local/lib", "/usr/lib64"):
+        b = Path(base)
+        if not b.exists():
+            continue
+        for p in b.glob("python3*/site-packages/guake/terminal.py"):
+            return p
+    return None
+
+
+def is_pristine(content):
+    """No patch applied, every anchor in place: Guake's own file."""
+    return all(old in content and new not in content for old, new in GUAKE_PATCHES)
+
+
+def patch_guake(repatch=False):
+    target = locate_guake_terminal()
+    if target is None:
+        print("smart-open: guake/terminal.py not found", file=sys.stderr)
+        return 1
+
+    content = target.read_text()
+    backup = target.with_suffix(target.suffix + ".smart-subl.bak")
+    # A Guake upgrade leaves a pristine file next to the previous version's backup.
+    if is_pristine(content) and not (backup.exists() and backup.read_text() == content):
+        subprocess.run(["sudo", "cp", "--preserve=mode,ownership",
+                        str(target), str(backup)], check=True)
+        print(f"smart-open: backed up the original to {backup}")
+    patched = content
+    if repatch:
+        if not backup.exists() or not is_pristine(backup.read_text()):
+            print(f"smart-open: no pristine original at {backup}; reinstall guake "
+                  "and run --patch-guake", file=sys.stderr)
+            return 1
+        patched = backup.read_text()
+    applied = 0
+    for i, (old, new) in enumerate(GUAKE_PATCHES, 1):
+        if new in patched:
+            print(f"smart-open: patch {i} already applied")
+            continue
+        if old not in patched:
+            print(
+                f"smart-open: patch {i}: expected block not found in {target}; "
+                "refusing to apply.\n"
+                "The file may have changed between Guake versions — patch manually.",
+                file=sys.stderr,
+            )
+            return 1
+        patched = patched.replace(old, new)
+        applied += 1
+        print(f"smart-open: patch {i} prepared")
+
+    if patched == content:
+        print(f"smart-open: nothing to do — already fully patched: {target}")
+        return 0
+
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+        f.write(patched)
+        tmp = f.name
+
+    try:
+        # No --preserve here: copying onto the existing target keeps its
+        # original root:root 0644, whereas preserving the temp file's mode would
+        # leave the system file owned by us and mode 0600.
+        subprocess.run(["sudo", "cp", tmp, str(target)], check=True)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+    print(f"smart-open: patched {target}")
+    print(f"smart-open: backup at {backup}")
+    print("Restart Guake (Quit + reopen) for the change to take effect.")
+    return 0
+
+
+def for_editor(path):
+    """Whether sublime is the one to open this path."""
+    if os.path.isdir(path) or path.lower().endswith((".html", ".htm")):
+        return False
+    if not os.path.getsize(path):
+        return True
+    mime = subprocess.run(["file", "-bL", "--mime", path], capture_output=True, text=True).stdout
+    # A click must never run a program, as the default app of some would.
+    return (mime.startswith("image/") or "charset=binary" not in mime
+            or bool(re.search(r"executable|dosexec|sharedlib|java|x-msi|shortcut", mime)))
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: smart-open [--from <dir>] <path>[:line[:col]]", file=sys.stderr)
+        print("       smart-open --patch-guake [--repatch]", file=sys.stderr)
+        sys.exit(2)
+
+    if sys.argv[1] == "--patch-guake":
+        sys.exit(patch_guake(repatch="--repatch" in sys.argv[2:]))
+
+    find_only = sys.argv[1] == "--find"
+    origin = sys.argv[sys.argv.index("--from") + 1] if "--from" in sys.argv[1:-2] else None
+    arg = sys.argv[-1]
+    is_url, line_part = HTTP_URL_RE.match(arg), ""
+    if not is_url:
+        arg, line_part = locate(arg, find_only, origin)
+    # The line is no sign of a text: Guake adds :1 to a path without one.
+    if is_url or not for_editor(arg):
+        subprocess.Popen(["xdg-open", arg], start_new_session=True,  # the caller's timeout must not stop a player
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    subprocess.run(["subl", f"{arg}:{line_part}" if line_part else arg])
+
+
+def locate(arg, find_only, origin):
+    """The one file a ref names and its line, or exit telling why there is none."""
+    path_part, line_part = parse_arg(arg)
+    # A ref ending a sentence drags its punctuation along; Guake passes "path:" without a line.
+    path_part = path_part.rstrip(".,;:") or path_part
+
+    # A folder of the other machine only may be missing here.
+    start = Path(origin) if origin and os.path.isdir(origin) else herdr_focused_cwd() or Path.cwd()
+    root = find_project_root(start)
+    matches = find_matches(path_part, root, start)
+    if find_only:
+        print("\n".join(matches))
+        sys.exit()
+    # A ref printed in a pane of the other machine is relative to its cwd there.
+    if not matches:
+        remote = [path_part] if os.path.isabs(os.path.expanduser(path_part)) else find_on_peer(path_part, origin)
+        # Synced trees share paths: open the local copy when there is one.
+        matches = [p if os.path.exists(p) else fetch_from_peer(p) for p in remote]
+        matches = [m for m in matches if m]
+
+    if len(matches) == 1:
+        return matches[0], line_part
+
+    copied = copy_to_clipboard(arg)
+    if not matches:
+        head = "smart-open: not found"
+        body = f"{arg}\n(copied to clipboard)" if copied else arg
+    else:
+        head = f"smart-open: {len(matches)} matches"
+        body = "\n".join(matches[:10])
+        if copied:
+            body += f"\n\n{arg} copied to clipboard"
+
+    print(head, file=sys.stderr)
+    print(body, file=sys.stderr)
+    notify(head, body)
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
