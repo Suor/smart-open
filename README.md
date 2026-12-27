@@ -27,8 +27,13 @@ ln -s "$PWD/smart-open/smart-open" ~/.local/bin/
 First match wins:
 
 1. The path as is.
-2. The path relative to the current folder, any of its parents or `bases` from the config.
-3. A file whose path ends this way in the current git repo, then in the folders of the Sublime project covering it, then in `additionalDirectories` of Claude Code settings.
+2. The path relative to the current folder, any of its parents, `bases` from the config or any of the folders below.
+3. A file whose path ends this way, looked up in turn in:
+    - the current git repo,
+    - all the folders of your Sublime project, the one that includes the current folder,
+    - `additionalDirectories` of Claude Code settings.
+
+Sublime projects are looked for in the current folder, its parents and `sublime_projects` from the config. Folders excluded in a project are skipped.
 
 The current folder is the one passed with `--from <dir>`, the one of a focused [herdr](https://herdr.dev) pane or simply the cwd. Use `--find` to print matches instead of opening them.
 
