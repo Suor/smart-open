@@ -7,7 +7,7 @@ pdf…) and URLs to their default app.
 Usage:
   smart-open [--from <dir>] <path>[:line[:col]]
   smart-open --find [--from <dir>] <path>
-  smart-open --patch-guake [--repatch]
+  smart-open --patch-guake
 
 Tries the path as-is first. If not found, searches a prioritised list of
 roots for a file whose path ends with the given suffix: the project tree
@@ -26,8 +26,7 @@ the original argument to the clipboard and shows a notification.
 --patch-guake: patch guake's terminal.py so that Ctrl+click on
 non-existent paths still invokes the configured quick-open command
 (by default Guake gives up and falls through to opening the text as
-a URL in the browser). With --repatch, start over from the backed-up
-original, so changed patches replace their older versions.
+a URL in the browser). Run again after updating smart-open or Guake.
 """
 import json
 import os
@@ -562,7 +561,7 @@ def is_pristine(content):
     return all(old in content and new not in content for old, new in GUAKE_PATCHES)
 
 
-def patch_guake(repatch=False):
+def patch_guake():
     target = locate_guake_terminal()
     if target is None:
         print("smart-open: guake/terminal.py not found", file=sys.stderr)
@@ -570,37 +569,30 @@ def patch_guake(repatch=False):
 
     content = target.read_text()
     backup = target.with_suffix(target.suffix + ".smart-subl.bak")
-    # A Guake upgrade leaves a pristine file next to the previous version's backup.
-    if is_pristine(content) and not (backup.exists() and backup.read_text() == content):
-        subprocess.run(["sudo", "cp", "--preserve=mode,ownership",
-                        str(target), str(backup)], check=True)
-        print(f"smart-open: backed up the original to {backup}")
-    patched = content
-    if repatch:
-        if not backup.exists() or not is_pristine(backup.read_text()):
-            print(f"smart-open: no pristine original at {backup}; reinstall guake "
-                  "and run --patch-guake", file=sys.stderr)
-            return 1
-        patched = backup.read_text()
-    applied = 0
-    for i, (old, new) in enumerate(GUAKE_PATCHES, 1):
-        if new in patched:
-            print(f"smart-open: patch {i} already applied")
-            continue
-        if old not in patched:
-            print(
-                f"smart-open: patch {i}: expected block not found in {target}; "
-                "refusing to apply.\n"
-                "The file may have changed between Guake versions — patch manually.",
-                file=sys.stderr,
-            )
-            return 1
-        patched = patched.replace(old, new)
-        applied += 1
-        print(f"smart-open: patch {i} prepared")
+    if is_pristine(content):
+        original = content
+        # A Guake upgrade leaves a pristine file next to the previous version's backup.
+        if not (backup.exists() and backup.read_text() == content):
+            subprocess.run(["sudo", "cp", "--preserve=mode,ownership",
+                            str(target), str(backup)], check=True)
+            print(f"smart-open: backed up the original to {backup}")
+    # Neither pristine nor patched is a Guake these patches don't know: its backup is of an older one.
+    elif "_original_find_quick_matcher" not in content:
+        print(f"smart-open: expected code not found in {target}; refusing to patch.\n"
+              "The file may have changed between Guake versions, patch manually.", file=sys.stderr)
+        return 1
+    elif backup.exists() and is_pristine(backup.read_text()):
+        original = backup.read_text()
+    else:
+        print(f"smart-open: no pristine original at {backup}; reinstall guake "
+              "and run --patch-guake", file=sys.stderr)
+        return 1
 
+    patched = original
+    for old, new in GUAKE_PATCHES:
+        patched = patched.replace(old, new)
     if patched == content:
-        print(f"smart-open: nothing to do — already fully patched: {target}")
+        print(f"smart-open: nothing to do, already up to date: {target}")
         return 0
 
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
@@ -639,11 +631,11 @@ def for_editor(path):
 def main():
     if len(sys.argv) < 2:
         print("usage: smart-open [--from <dir>] <path>[:line[:col]]", file=sys.stderr)
-        print("       smart-open --patch-guake [--repatch]", file=sys.stderr)
+        print("       smart-open --patch-guake", file=sys.stderr)
         sys.exit(2)
 
     if sys.argv[1] == "--patch-guake":
-        sys.exit(patch_guake(repatch="--repatch" in sys.argv[2:]))
+        sys.exit(patch_guake())
 
     find_only = sys.argv[1] == "--find"
     origin = sys.argv[sys.argv.index("--from") + 1] if "--from" in sys.argv[1:-2] else None

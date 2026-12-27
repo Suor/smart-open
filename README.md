@@ -57,8 +57,7 @@ A file found on the other machine only is copied to `~/.cache/smart-open` and op
 Set the quick open command in Guake preferences to `smart-open %(file_path)s:%(line_number)s`, then:
 
 ```bash
-smart-open --patch-guake            # asks for sudo, keeps a backup
-smart-open --patch-guake --repatch  # start over from the backup, use after updating smart-open
+smart-open --patch-guake  # asks for sudo, keeps a backup
 ```
 
-Without the patch Guake only passes on paths it can find itself and opens the rest as links in a browser. Restart Guake afterwards, patch again once Guake is updated.
+Without the patch Guake only passes on paths it can find itself and opens the rest as links in a browser. Restart Guake afterwards. Run it again once Guake or smart-open is updated.
