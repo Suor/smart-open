@@ -186,7 +186,7 @@ def find_matches(path_suffix, root, start=None):
     Match on a path-separator boundary (or whole basename).
     """
     # Try the path verbatim first.
-    direct = Path(path_suffix).expanduser()
+    direct = Path(os.path.expanduser(path_suffix))  # leaves ~name of no user as is, Path.expanduser() raises
     if direct.exists():
         return [str(absolute(Path.cwd(), path_suffix))]
 
@@ -431,7 +431,7 @@ from guake.globals import QUICK_OPEN_MATCHERS
 _FILENAME_LINE = [m for m in QUICK_OPEN_MATCHERS if "Filename:line" in m[0]]
 QUICK_OPEN_MATCHERS = [m for m in QUICK_OPEN_MATCHERS if m not in _FILENAME_LINE] + [(
     "Bare path, optionally with :line[:col]",
-    r"(?<![[:alnum:]_.~/!-])(?:~|\\.{1,2})?/?(?:[[:alnum:]_.+@!-]+/)+[[:alnum:]_.+@!-]*[[:alnum:]_+@-](?::[0-9]+){0,2}",
+    r"(?<![[:alnum:]_.~/!-])(?:~|\\.{1,2})?/?(?:[[:alnum:]_.+@!~-]+/)+[[:alnum:]_.+@!~-]*[[:alnum:]_+@~-](?::[0-9]+){0,2}",
     r"^\\s*([^\\s:]+)(?::([0-9]+))?(?::[0-9]+)?$",
 )] + _FILENAME_LINE
 """,
